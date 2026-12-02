@@ -51,6 +51,49 @@ also runs paired optimizer steps on seeded synthetic token batches, reporting
 effective tokens per second and peak PyTorch CUDA allocation per model.
 Use `--model /path/to/checkpoint` to benchmark a local copy.
 
+## Paired continued pretraining
+
+Place the selected Parquet shards under `data/raw` and use a local copy of
+the fixed Qwen3 Base snapshot. The GSM8K and MATH-500 test files supply the
+decontamination filter.
+[FineMath 4+](https://huggingface.co/datasets/HuggingFaceTB/finemath/tree/e92b25a616738fe95dc186b64dfb19f9c8525594/finemath-4plus)
+[FineWeb-Edu 10BT](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu/tree/87f09149ef4734204d70ed1d046ddc9ca3f2b8f9/sample/10BT)
+[GSM8K main/test](https://huggingface.co/datasets/openai/gsm8k/tree/740312add88f781978c0658806c59bc2815b9866/main)
+[MATH-500 test](https://huggingface.co/datasets/HuggingFaceH4/MATH-500/blob/6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be/test.jsonl)
+
+```bash
+db_model=/path/to/local/qwen3-0.6b-base
+
+uv run --locked --offline python -m depthbridge.prepare \
+  --model "$db_model" \
+  --math 'data/raw/finemath/finemath-4plus/*.parquet' \
+  --general data/raw/fineweb-edu/sample/10BT/013_00000.parquet \
+  --gsm8k data/raw/gsm8k/main/test-00000-of-00001.parquet \
+  --math500 data/raw/math500/test.jsonl \
+  --output data/packed-30m-seed42
+
+for db_arch in baseline dca; do
+  uv run --locked --offline python -m depthbridge.train \
+    --model "$db_model" --data data/packed-30m-seed42 \
+    --arch "$db_arch" --output "runs/cpt-30m-seed42-$db_arch"
+done
+
+uv run --locked --offline python -m depthbridge.compare \
+  --baseline runs/cpt-30m-seed42-baseline --dca runs/cpt-30m-seed42-dca
+```
+
+Preparation filters benchmark overlaps and removes exact and probable near
+duplicates among retained documents across both corpora. It writes checksummed
+packed arrays, document provenance, and a seeded 70/30 math and general
+training order. Each arm uses the same packed arrays.
+
+For a pilot, pass `--train-tokens 500000` and distinct output directories to
+both training commands. Use `--stop-after-steps 8` to save and pause, and then
+repeat the command with `--resume` in place of `--stop-after-steps 8`. The
+runner keeps the latest resumable checkpoint in each arm's output directory
+and logs math and general NLL at evaluation points. The comparison reports
+separate estimates at the same training time and the same effective token budget.
+
 [DeepCrossAttention, Figure 3 and §3](https://arxiv.org/html/2502.06785v2)
 
 ## Upstream attribution

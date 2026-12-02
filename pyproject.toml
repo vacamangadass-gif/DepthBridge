@@ -6,6 +6,8 @@ readme = "README.md"
 requires-python = ">=3.11,<3.13"
 dependencies = [
     "accelerate==1.11.0",
+    "numpy>=2,<3",
+    "pyarrow==22.0.0",
     "torch==2.14.1",
     "transformers==4.57.1",
 ]
