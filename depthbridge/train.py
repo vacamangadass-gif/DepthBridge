@@ -37,6 +37,11 @@ def parse_args():
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--gradient-accumulation", type=int, default=4)
     parser.add_argument("--learning-rate", type=float, default=1e-5)
+    parser.add_argument(
+        "--router-learning-rate",
+        type=float,
+        help="Peak learning rate for DCA routers. Defaults to --learning-rate.",
+    )
     parser.add_argument("--eval-every-tokens", type=int, default=2_000_000)
     parser.add_argument("--checkpoint-every-tokens", type=int, default=5_000_000)
     parser.add_argument("--eval-max-batches", type=int)
@@ -58,6 +63,14 @@ def parse_args():
         parser.error("token counts, batch sizes, and step counts must be positive")
     if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
         parser.error("learning rate must be finite and positive")
+    if args.router_learning_rate is not None:
+        if args.arch != "dca":
+            parser.error("--router-learning-rate requires --arch dca")
+        if (
+            not math.isfinite(args.router_learning_rate)
+            or args.router_learning_rate <= 0
+        ):
+            parser.error("router learning rate must be finite and positive")
     if not args.model.is_dir() or not args.data.is_dir():
         parser.error("model and data must be local directories")
     if args.device == "cuda" and not torch.cuda.is_available():
@@ -226,7 +239,7 @@ def evaluate(model, array, args, device, use_bfloat16):
 
 
 def write_metrics(
-    args, model, data, progress, device, use_bfloat16, tokens, lr, train_nll
+    args, model, optimizer, data, progress, device, use_bfloat16, tokens, train_nll
 ):
     sync(device)
     started = time.perf_counter()
@@ -252,12 +265,16 @@ def write_metrics(
         "peak_allocated_mib": progress.peak_allocated_bytes / 2**20
         if device.type == "cuda"
         else None,
-        "learning_rate": lr,
+        "learning_rate": optimizer.param_groups[0]["lr"] if tokens else 0.0,
         "math_nll": math_nll,
         "validation_math_tokens": math_tokens,
         "general_nll": general_nll,
         "validation_general_tokens": general_tokens,
     }
+    if args.router_learning_rate is not None:
+        record["router_learning_rate"] = (
+            optimizer.param_groups[1]["lr"] if tokens else 0.0
+        )
     encoded = json.dumps(record, allow_nan=False)
     with (args.output / "metrics.jsonl").open("a") as handle:
         handle.write(encoded + "\n")
@@ -288,10 +305,34 @@ def load_model(args, checkpoint, device):
     ).to(device)
 
 
+def build_optimizer(model, args):
+    if args.router_learning_rate is None:
+        return torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
+
+    router_parameters = [
+        parameter
+        for layer in model.model.layers
+        for parameter in layer.router.parameters()
+    ]
+    router_ids = {id(parameter) for parameter in router_parameters}
+    backbone_parameters = [
+        parameter for parameter in model.parameters() if id(parameter) not in router_ids
+    ]
+    return torch.optim.AdamW(
+        [
+            {"params": backbone_parameters},
+            {"params": router_parameters, "lr": args.router_learning_rate},
+        ],
+        lr=args.learning_rate,
+    )
+
+
 def training_config(args, hashes, train_rows, sequence_length, device):
     options = vars(args).copy()
     for key in ("resume", "stop_after_steps", "output"):
         del options[key]
+    if args.router_learning_rate is None:
+        del options["router_learning_rate"]
     options["data"] = str(args.data.resolve())
     options["model"] = str(args.model.resolve())
     files = sorted(args.model.glob("*.safetensors"))
@@ -375,11 +416,15 @@ def run(args):
 
     torch.manual_seed(args.seed)
     model = load_model(args, last, device).train()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
+    optimizer = build_optimizer(model, args)
+    # Capture the configured peaks before loading the checkpoint's scheduled rates.
+    peak_lrs = [group["lr"] for group in optimizer.param_groups]
     if last is None:
         # The two model constructors can consume different amounts of randomness.
         torch.manual_seed(args.seed)
-        write_metrics(args, model, data, progress, device, use_bfloat16, 0, 0.0, None)
+        write_metrics(
+            args, model, optimizer, data, progress, device, use_bfloat16, 0, None
+        )
     else:
         saved = torch.load(last / "optimizer.pt", map_location="cpu", weights_only=True)
         optimizer.load_state_dict(saved["optimizer"])
@@ -399,9 +444,9 @@ def run(args):
         start = progress.rows
         stop = min(start + step_rows, train_rows)
         tokens = (stop - start) * row_tokens
-        lr = learning_rate(args.learning_rate, stop * row_tokens, total_tokens)
-        for group in optimizer.param_groups:
-            group["lr"] = lr
+        consumed = stop * row_tokens
+        for group, peak_lr in zip(optimizer.param_groups, peak_lrs, strict=True):
+            group["lr"] = learning_rate(peak_lr, consumed, total_tokens)
         optimizer.zero_grad(set_to_none=True)
         for batch in iter_batches(train, start, stop, args.batch_size, device):
             count = batch.shape[0] * row_tokens
@@ -420,7 +465,6 @@ def run(args):
             and progress.step - starting_step >= args.stop_after_steps
         )
         previous = start * row_tokens
-        consumed = stop * row_tokens
         needs_eval = (
             consumed // args.eval_every_tokens > previous // args.eval_every_tokens
         )
@@ -446,12 +490,12 @@ def run(args):
             write_metrics(
                 args,
                 model,
+                optimizer,
                 data,
                 progress,
                 device,
                 use_bfloat16,
                 consumed,
-                lr,
                 progress.pending_loss_sum / progress.pending_loss_tokens,
             )
             progress.pending_loss_sum = 0.0

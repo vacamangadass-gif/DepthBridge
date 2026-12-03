@@ -94,6 +94,14 @@ runner keeps the latest resumable checkpoint in each arm's output directory
 and logs math and general NLL at evaluation points. The comparison reports
 separate estimates at the same training time and the same effective token budget.
 
+For a DCA router learning-rate trial, pass `--router-learning-rate 3e-5` to the
+DCA training command. `--learning-rate` sets the backbone peak. Both groups use
+the same token-based warmup and decay. With sequence length 2048, batch size 1,
+and gradient accumulation 4, `--train-tokens 30000000 --stop-after-steps 1222`
+keeps the 30M schedule and saves a checkpoint at 10,005,736 effective tokens.
+Pass `--allow-different-git-commits` to `depthbridge.compare` if the baseline was
+trained on an earlier compatible revision. The report records both commits.
+
 [DeepCrossAttention, Figure 3 and §3](https://arxiv.org/html/2502.06785v2)
 
 ## Upstream attribution

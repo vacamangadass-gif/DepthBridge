@@ -58,9 +58,15 @@ def compare_at(baseline, dca, key):
     }
 
 
-def compare(baseline_dir, dca_dir):
+def compare(baseline_dir, dca_dir, *, allow_different_git_commits=False):
     base_config, baseline = load_run(baseline_dir, "baseline")
     dca_config, dca = load_run(dca_dir, "dca")
+    router_peak_lr = dca_config.pop("router_learning_rate", None)
+    if allow_different_git_commits:
+        git_commits = {
+            "baseline": base_config.pop("git_commit", None),
+            "dca": dca_config.pop("git_commit", None),
+        }
     if base_config != dca_config:
         differences = sorted(
             key
@@ -71,7 +77,7 @@ def compare(baseline_dir, dca_dir):
     for key in ("validation_math_tokens", "validation_general_tokens"):
         if len({point[key] for point in baseline + dca}) != 1:
             raise ValueError(f"Paired evaluations used different {key}")
-    return {
+    report = {
         "seed": base_config["seed"],
         "zero_step": {"baseline": baseline[0], "dca": dca[0]},
         "final": {"baseline": baseline[-1], "dca": dca[-1]},
@@ -79,14 +85,29 @@ def compare(baseline_dir, dca_dir):
         "same_training_time": compare_at(baseline, dca, "train_seconds"),
         "interpolation": "Linear between the reported evaluation brackets",
     }
+    if router_peak_lr is not None:
+        report["dca_router_peak_learning_rate"] = router_peak_lr
+    if allow_different_git_commits:
+        report["git_commits"] = git_commits
+    return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--dca", type=Path, required=True)
+    parser.add_argument(
+        "--allow-different-git-commits",
+        action="store_true",
+        help="Compare runs at different revisions and record both commits in the report.",
+    )
     args = parser.parse_args()
-    print(json.dumps(compare(args.baseline, args.dca), indent=2, allow_nan=False))
+    report = compare(
+        args.baseline,
+        args.dca,
+        allow_different_git_commits=args.allow_different_git_commits,
+    )
+    print(json.dumps(report, indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":
